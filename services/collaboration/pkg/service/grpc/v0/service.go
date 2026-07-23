@@ -13,6 +13,7 @@ import (
 	userv1beta1 "github.com/cs3org/go-cs3apis/cs3/identity/user/v1beta1"
 	rpcv1beta1 "github.com/cs3org/go-cs3apis/cs3/rpc/v1beta1"
 	providerv1beta1 "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
+	ctxpkg "github.com/opencloud-eu/reva/v2/pkg/ctx"
 	"github.com/opencloud-eu/reva/v2/pkg/rgrpc/todo/pool"
 	"github.com/opencloud-eu/reva/v2/pkg/storagespace"
 	"github.com/opencloud-eu/reva/v2/pkg/utils"
@@ -106,7 +107,11 @@ func (s *Service) OpenInApp(
 	fileExt := path.Ext(req.GetResourceInfo().GetPath())
 
 	// get the appURL we need to use
-	appURL := s.getAppUrl(fileExt, req.GetViewMode())
+	mobile := false
+	if parsedUA, ok := ctxpkg.ContextGetUserAgent(ctx); ok {
+		mobile = parsedUA.Mobile
+	}
+	appURL := s.getAppUrl(fileExt, req.GetViewMode(), mobile)
 	if appURL == "" {
 		logger.Error().Msg("OpenInApp: neither edit nor view app URL found")
 		return nil, errors.New("neither edit nor view app URL found")
@@ -177,19 +182,14 @@ func (s *Service) OpenInApp(
 	}, nil
 }
 
-// getAppUrl will get the appURL that should be used based on the extension
-// and the provided view mode.
-// "view" urls will be chosen first, then if the view mode is "read/write",
-// "edit" urls will be prioritized. Note that "view" url might be returned for
-// "read/write" view mode if no "edit" url is found.
-func (s *Service) getAppUrl(fileExt string, viewMode appproviderv1beta1.ViewMode) string {
-	// prioritize view action if possible
-	appURL := s.appURLs.GetAppURLFor("view", fileExt)
-
+// getAppUrl returns the WOPI action URL for the given file extension, view mode and device type.
+// For OnlyOffice-compatible apps the mobile-specific actions (mobileEdit, mobileView) are
+// preferred when mobile is true. Falls back to desktop actions if no mobile URL is available.
+func (s *Service) getAppUrl(fileExt string, viewMode appproviderv1beta1.ViewMode, mobile bool) string {
 	if strings.ToLower(s.config.App.Product) == "collabora" {
-		// collabora provides only one action per extension. usual options
-		// are "view" (checked above), "edit" or "view_comment" (this last one
-		// is exclusive of collabora)
+		// Collabora auto-adapts its UI via User-Agent detection in the browser;
+		// a single action URL covers both desktop and mobile.
+		appURL := s.appURLs.GetAppURLFor("view", fileExt)
 		if appURL == "" {
 			if editURL := s.appURLs.GetAppURLFor("edit", fileExt); editURL != "" {
 				return editURL
@@ -198,16 +198,29 @@ func (s *Service) getAppUrl(fileExt string, viewMode appproviderv1beta1.ViewMode
 				return commentURL
 			}
 		}
-	} else {
-		// If not collabora, there might be an edit action for the extension.
-		// If read/write mode has been requested, prioritize edit action.
-		if viewMode == appproviderv1beta1.ViewMode_VIEW_MODE_READ_WRITE {
-			if editAppURL := s.appURLs.GetAppURLFor("edit", fileExt); editAppURL != "" {
-				appURL = editAppURL
-			}
-		}
+		return appURL
 	}
 
+	// For OnlyOffice-compatible apps (e.g. Euro-Office), prefer mobile-specific WOPI
+	// actions when the request originates from a mobile device.
+	if mobile {
+		if viewMode == appproviderv1beta1.ViewMode_VIEW_MODE_READ_WRITE {
+			if mobileEditURL := s.appURLs.GetAppURLFor("mobileEdit", fileExt); mobileEditURL != "" {
+				return mobileEditURL
+			}
+		}
+		if mobileViewURL := s.appURLs.GetAppURLFor("mobileView", fileExt); mobileViewURL != "" {
+			return mobileViewURL
+		}
+		// fall through to desktop actions if no mobile actions are available
+	}
+
+	appURL := s.appURLs.GetAppURLFor("view", fileExt)
+	if viewMode == appproviderv1beta1.ViewMode_VIEW_MODE_READ_WRITE {
+		if editAppURL := s.appURLs.GetAppURLFor("edit", fileExt); editAppURL != "" {
+			appURL = editAppURL
+		}
+	}
 	return appURL
 }
 
